@@ -5,7 +5,7 @@ name: "Build, Push & Deploy to EKS"
 # Push to the `deploy-eks` branch to run this one.
 on:
   push:
-    branches: [deploy-eks]
+    branches: [main]
   workflow_dispatch: {}   # lets you click "Run workflow" manually in the Actions tab
 
 env:
