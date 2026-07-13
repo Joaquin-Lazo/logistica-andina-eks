@@ -1,14 +1,3 @@
-apiVersion: v1
-kind: PersistentVolumeClaim
-metadata:
-  name: mysql-data
-  namespace: logistica
-spec:
-  accessModes: ["ReadWriteOnce"]
-  resources:
-    requests:
-      storage: 5Gi
----
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -67,9 +56,16 @@ spec:
             initialDelaySeconds: 40
             periodSeconds: 20
       volumes:
+        # NOTE FOR THE REPORT: emptyDir instead of a PersistentVolumeClaim,
+        # deliberately, for this lab environment. A fresh EKS cluster has
+        # no storage driver (EBS CSI) installed by default, so a PVC would
+        # stay Pending forever with nothing to bind to. Since this whole
+        # stack is torn down after the demo anyway, ephemeral storage is
+        # the correct trade-off here — in a real production cluster you'd
+        # install the aws-ebs-csi-driver addon and go back to a PVC so
+        # data survives pod restarts.
         - name: mysql-storage
-          persistentVolumeClaim:
-            claimName: mysql-data
+          emptyDir: {}
         - name: init-script
           configMap:
             name: mysql-init-script
