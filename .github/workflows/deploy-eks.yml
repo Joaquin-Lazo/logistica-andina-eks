@@ -1,0 +1,112 @@
+name: "Build, Push & Deploy to EKS"
+
+# NOTE: keeps the old deploy.yml (EC2/SSH) untouched — this is a
+# separate workflow so you can trigger EITHER path independently.
+# Push to the `deploy-eks` branch to run this one.
+on:
+  push:
+    branches: [deploy-eks]
+  workflow_dispatch: {}   # lets you click "Run workflow" manually in the Actions tab
+
+env:
+  AWS_REGION: ${{ secrets.AWS_REGION }}
+  ECR_REGISTRY: ${{ secrets.AWS_ACCOUNT_ID }}.dkr.ecr.${{ secrets.AWS_REGION }}.amazonaws.com
+  CLUSTER_NAME: logistica-andina
+  NAMESPACE: logistica
+
+jobs:
+  build-and-push:
+    runs-on: ubuntu-latest
+    outputs:
+      image_tag: ${{ steps.tag.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compute image tag (short SHA — real traceability, not just "latest")
+        id: tag
+        run: echo "tag=${GITHUB_SHA::8}" >> "$GITHUB_OUTPUT"
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-session-token: ${{ secrets.AWS_SESSION_TOKEN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login to ECR
+        run: aws ecr get-login-password | docker login --username AWS --password-stdin ${{ env.ECR_REGISTRY }}
+
+      - name: Build and push all images
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          set -e
+          docker build -t ${{ env.ECR_REGISTRY }}/logistica-frontend:$TAG ./front_despacho
+          docker build -t ${{ env.ECR_REGISTRY }}/logistica-ventas:$TAG ./back-Ventas_SpringBoot/Springboot-API-REST
+          docker build -t ${{ env.ECR_REGISTRY }}/logistica-despachos:$TAG ./back-Despachos_SpringBoot/Springboot-API-REST-DESPACHO
+
+          docker tag ${{ env.ECR_REGISTRY }}/logistica-frontend:$TAG   ${{ env.ECR_REGISTRY }}/logistica-frontend:latest
+          docker tag ${{ env.ECR_REGISTRY }}/logistica-ventas:$TAG     ${{ env.ECR_REGISTRY }}/logistica-ventas:latest
+          docker tag ${{ env.ECR_REGISTRY }}/logistica-despachos:$TAG  ${{ env.ECR_REGISTRY }}/logistica-despachos:latest
+
+          docker push ${{ env.ECR_REGISTRY }}/logistica-frontend:$TAG
+          docker push ${{ env.ECR_REGISTRY }}/logistica-ventas:$TAG
+          docker push ${{ env.ECR_REGISTRY }}/logistica-despachos:$TAG
+          docker push ${{ env.ECR_REGISTRY }}/logistica-frontend:latest
+          docker push ${{ env.ECR_REGISTRY }}/logistica-ventas:latest
+          docker push ${{ env.ECR_REGISTRY }}/logistica-despachos:latest
+
+  deploy:
+    needs: build-and-push
+    runs-on: ubuntu-latest
+    env:
+      IMAGE_TAG: ${{ needs.build-and-push.outputs.image_tag }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-session-token: ${{ secrets.AWS_SESSION_TOKEN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Update kubeconfig for the EKS cluster
+        run: aws eks update-kubeconfig --name ${{ env.CLUSTER_NAME }} --region ${{ env.AWS_REGION }}
+
+      - name: Create namespace (idempotent)
+        run: kubectl apply -f k8s/00-namespace.yaml
+
+      - name: Create/update DB secret directly from GitHub Secrets
+        run: |
+          kubectl create secret generic logistica-db-secret \
+            --namespace ${{ env.NAMESPACE }} \
+            --from-literal=DB_USERNAME=${{ secrets.DB_USERNAME }} \
+            --from-literal=DB_PASSWORD=${{ secrets.DB_PASSWORD }} \
+            --from-literal=MYSQL_ROOT_PASSWORD=${{ secrets.MYSQL_ROOT_PASSWORD }} \
+            --dry-run=client -o yaml | kubectl apply -f -
+
+      - name: Apply ConfigMaps
+        run: kubectl apply -f k8s/01-configmap.yaml
+
+      - name: Apply MySQL (Deployment + PVC + Service)
+        run: kubectl apply -f k8s/03-mysql.yaml
+
+      - name: Wait for MySQL to be ready
+        run: kubectl rollout status deployment/mysql-db -n ${{ env.NAMESPACE }} --timeout=180s
+
+      - name: Substitute image vars and apply app manifests
+        run: |
+          for f in k8s/04-ventas.yaml k8s/05-despachos.yaml k8s/06-frontend.yaml; do
+            ECR_REGISTRY=${{ env.ECR_REGISTRY }} IMAGE_TAG=${{ env.IMAGE_TAG }} \
+              envsubst < "$f" | kubectl apply -f -
+          done
+
+      - name: Wait for rollouts
+        run: |
+          kubectl rollout status deployment/ventas-service -n ${{ env.NAMESPACE }} --timeout=180s
+          kubectl rollout status deployment/despachos-service -n ${{ env.NAMESPACE }} --timeout=180s
+          kubectl rollout status deployment/frontend -n ${{ env.NAMESPACE }} --timeout=180s
+
+      - name: Show public endpoint (frontend LoadBalancer)
+        run: kubectl get svc frontend -n ${{ env.NAMESPACE }}

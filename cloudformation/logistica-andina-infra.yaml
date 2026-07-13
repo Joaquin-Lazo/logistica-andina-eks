@@ -1,0 +1,521 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Logistica Andina - Network + ECR + EKS (adapted from course template)
+
+Parameters:
+
+  EksClusterRoleName:
+    Type: String
+    Description: Nombre del rol IAM para el cluster EKS (sin el prefijo ARN) - en Learner Lab normalmente "LabRole"
+    MinLength: 1
+    Default: LabRole
+
+  EksNodeRoleName:
+    Type: String
+    Description: Nombre del rol IAM para el node group de EKS (sin el prefijo ARN) - en Learner Lab normalmente "LabRole" también
+    MinLength: 1
+    Default: LabRole
+
+  ClusterName:
+    Type: String
+    Description: Nombre del cluster EKS
+    Default: logistica-eks
+
+  ClusterVersion:
+    Type: String
+    Description: Version de Kubernetes para EKS. Verificar versiones soportadas antes de desplegar (aws eks describe-addon-versions), ya que EKS retira versiones antiguas con el tiempo.
+    Default: "1.31"
+
+  NodeInstanceType:
+    Type: String
+    Description: Tipo de instancia EC2 para el node group
+    Default: t3.medium
+
+  NodeDesiredSize:
+    Type: Number
+    Default: 2
+
+  NodeMinSize:
+    Type: Number
+    Default: 2
+
+  NodeMaxSize:
+    Type: Number
+    Default: 3
+
+Resources:
+
+  #################################
+  # VPC
+  #################################
+
+  DevOpsVPC:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.0.0.0/16
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags:
+        - Key: Name
+          Value: logistica-vpc
+
+  #################################
+  # INTERNET GATEWAY
+  #################################
+
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags:
+        - Key: Name
+          Value: logistica-igw
+
+  VPCGatewayAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref DevOpsVPC
+      InternetGatewayId: !Ref InternetGateway
+
+  #################################
+  # PUBLIC SUBNETS
+  #################################
+
+  PublicSubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref DevOpsVPC
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      CidrBlock: 10.0.1.0/24
+      MapPublicIpOnLaunch: true
+      Tags:
+        - Key: Name
+          Value: public-subnet-a
+        - Key: kubernetes.io/role/elb
+          Value: "1"
+        - Key: !Sub kubernetes.io/cluster/${ClusterName}
+          Value: "shared"
+
+  PublicSubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref DevOpsVPC
+      AvailabilityZone: !Select [1, !GetAZs ""]
+      CidrBlock: 10.0.2.0/24
+      MapPublicIpOnLaunch: true
+      Tags:
+        - Key: Name
+          Value: public-subnet-b
+        - Key: kubernetes.io/role/elb
+          Value: "1"
+        - Key: !Sub kubernetes.io/cluster/${ClusterName}
+          Value: "shared"
+
+  #################################
+  # PRIVATE SUBNETS AZ A
+  #################################
+
+  PrivateSubnetA1:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref DevOpsVPC
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      CidrBlock: 10.0.11.0/24
+      Tags:
+        - Key: Name
+          Value: private-subnet-a1
+        - Key: kubernetes.io/role/internal-elb
+          Value: "1"
+        - Key: !Sub kubernetes.io/cluster/${ClusterName}
+          Value: "shared"
+
+  PrivateSubnetA2:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref DevOpsVPC
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      CidrBlock: 10.0.12.0/24
+      Tags:
+        - Key: Name
+          Value: private-subnet-a2
+        - Key: kubernetes.io/role/internal-elb
+          Value: "1"
+        - Key: !Sub kubernetes.io/cluster/${ClusterName}
+          Value: "shared"
+
+  #################################
+  # PRIVATE SUBNETS AZ B
+  #################################
+
+  PrivateSubnetB1:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref DevOpsVPC
+      AvailabilityZone: !Select [1, !GetAZs ""]
+      CidrBlock: 10.0.21.0/24
+      Tags:
+        - Key: Name
+          Value: private-subnet-b1
+        - Key: kubernetes.io/role/internal-elb
+          Value: "1"
+        - Key: !Sub kubernetes.io/cluster/${ClusterName}
+          Value: "shared"
+
+  PrivateSubnetB2:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref DevOpsVPC
+      AvailabilityZone: !Select [1, !GetAZs ""]
+      CidrBlock: 10.0.22.0/24
+      Tags:
+        - Key: Name
+          Value: private-subnet-b2
+        - Key: kubernetes.io/role/internal-elb
+          Value: "1"
+        - Key: !Sub kubernetes.io/cluster/${ClusterName}
+          Value: "shared"
+
+  #################################
+  # NAT GATEWAY
+  #################################
+
+  NatEIP:
+    Type: AWS::EC2::EIP
+    DependsOn: VPCGatewayAttachment
+    Properties:
+      Domain: vpc
+      Tags:
+        - Key: Name
+          Value: logistica-nat-eip
+
+  NatGateway:
+    Type: AWS::EC2::NatGateway
+    DependsOn: VPCGatewayAttachment
+    Properties:
+      AllocationId: !GetAtt NatEIP.AllocationId
+      SubnetId: !Ref PublicSubnetA
+      Tags:
+        - Key: Name
+          Value: logistica-nat
+
+  #################################
+  # PUBLIC ROUTE TABLE
+  #################################
+
+  PublicRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref DevOpsVPC
+      Tags:
+        - Key: Name
+          Value: public-route-table
+
+  PublicDefaultRoute:
+    Type: AWS::EC2::Route
+    DependsOn: VPCGatewayAttachment
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+
+  #################################
+  # PRIVATE ROUTE TABLE
+  #################################
+
+  PrivateRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref DevOpsVPC
+      Tags:
+        - Key: Name
+          Value: private-route-table
+
+  PrivateDefaultRoute:
+    Type: AWS::EC2::Route
+    DependsOn: NatGateway
+    Properties:
+      RouteTableId: !Ref PrivateRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      NatGatewayId: !Ref NatGateway
+
+  #################################
+  # PUBLIC ASSOCIATIONS
+  #################################
+
+  PublicSubnetAAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      SubnetId: !Ref PublicSubnetA
+
+  PublicSubnetBAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      SubnetId: !Ref PublicSubnetB
+
+  #################################
+  # PRIVATE ASSOCIATIONS
+  #################################
+
+  PrivateSubnetA1Association:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      RouteTableId: !Ref PrivateRouteTable
+      SubnetId: !Ref PrivateSubnetA1
+
+  PrivateSubnetA2Association:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      RouteTableId: !Ref PrivateRouteTable
+      SubnetId: !Ref PrivateSubnetA2
+
+  PrivateSubnetB1Association:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      RouteTableId: !Ref PrivateRouteTable
+      SubnetId: !Ref PrivateSubnetB1
+
+  PrivateSubnetB2Association:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      RouteTableId: !Ref PrivateRouteTable
+      SubnetId: !Ref PrivateSubnetB2
+
+  #####################################################
+  # ECR - one repo per component of Logistica Andina
+  #####################################################
+
+  FrontendRepo:
+    Type: AWS::ECR::Repository
+    Properties:
+      RepositoryName: logistica-frontend
+      ImageScanningConfiguration:
+        ScanOnPush: true
+      LifecyclePolicy:
+        LifecyclePolicyText: |
+          {
+            "rules": [{
+              "rulePriority": 1,
+              "description": "Keep last 10 images",
+              "selection": { "tagStatus": "any", "countType": "imageCountMoreThan", "countNumber": 10 },
+              "action": { "type": "expire" }
+            }]
+          }
+
+  VentasRepo:
+    Type: AWS::ECR::Repository
+    Properties:
+      RepositoryName: logistica-ventas
+      ImageScanningConfiguration:
+        ScanOnPush: true
+      LifecyclePolicy:
+        LifecyclePolicyText: |
+          {
+            "rules": [{
+              "rulePriority": 1,
+              "description": "Keep last 10 images",
+              "selection": { "tagStatus": "any", "countType": "imageCountMoreThan", "countNumber": 10 },
+              "action": { "type": "expire" }
+            }]
+          }
+
+  DespachosRepo:
+    Type: AWS::ECR::Repository
+    Properties:
+      RepositoryName: logistica-despachos
+      ImageScanningConfiguration:
+        ScanOnPush: true
+      LifecyclePolicy:
+        LifecyclePolicyText: |
+          {
+            "rules": [{
+              "rulePriority": 1,
+              "description": "Keep last 10 images",
+              "selection": { "tagStatus": "any", "countType": "imageCountMoreThan", "countNumber": 10 },
+              "action": { "type": "expire" }
+            }]
+          }
+
+  #####################################################
+  # EKS CLUSTER
+  #####################################################
+
+  EKSCluster:
+    Type: AWS::EKS::Cluster
+    Properties:
+      Name: !Ref ClusterName
+
+      Version: !Ref ClusterVersion
+
+      RoleArn: !Sub 'arn:aws:iam::${AWS::AccountId}:role/${EksClusterRoleName}'
+
+      ResourcesVpcConfig:
+        EndpointPrivateAccess: true
+        EndpointPublicAccess: true
+
+        SubnetIds:
+          - !Ref PublicSubnetA
+          - !Ref PublicSubnetB
+          - !Ref PrivateSubnetA1
+          - !Ref PrivateSubnetA2
+          - !Ref PrivateSubnetB1
+          - !Ref PrivateSubnetB2
+
+      Logging:
+        ClusterLogging:
+          EnabledTypes:
+            - Type: api
+            - Type: audit
+            - Type: authenticator
+            - Type: controllerManager
+            - Type: scheduler
+
+  #####################################################
+  # MANAGED NODE GROUP
+  #####################################################
+
+  EKSNodeGroup:
+    Type: AWS::EKS::Nodegroup
+    DependsOn:
+      - EKSCluster
+
+    Properties:
+      ClusterName: !Ref EKSCluster
+
+      NodegroupName: logistica-nodegroup
+
+      NodeRole: !Sub 'arn:aws:iam::${AWS::AccountId}:role/${EksNodeRoleName}'
+
+      CapacityType: ON_DEMAND
+
+      InstanceTypes:
+        - !Ref NodeInstanceType
+
+      AmiType: AL2023_x86_64_STANDARD
+
+      DiskSize: 20
+
+      ScalingConfig:
+        MinSize: !Ref NodeMinSize
+        DesiredSize: !Ref NodeDesiredSize
+        MaxSize: !Ref NodeMaxSize
+
+      UpdateConfig:
+        MaxUnavailable: 1
+
+      Labels:
+        environment: lab
+        project: logistica-andina
+
+      Subnets:
+        - !Ref PrivateSubnetA1
+        - !Ref PrivateSubnetA2
+        - !Ref PrivateSubnetB1
+        - !Ref PrivateSubnetB2
+
+  #####################################################
+  # ADDONS
+  #####################################################
+
+  VpcCniAddon:
+    Type: AWS::EKS::Addon
+    DependsOn:
+      - EKSNodeGroup
+    Properties:
+      ClusterName: !Ref EKSCluster
+      AddonName: vpc-cni
+
+  CoreDnsAddon:
+    Type: AWS::EKS::Addon
+    DependsOn:
+      - EKSNodeGroup
+    Properties:
+      ClusterName: !Ref EKSCluster
+      AddonName: coredns
+
+  KubeProxyAddon:
+    Type: AWS::EKS::Addon
+    DependsOn:
+      - EKSNodeGroup
+    Properties:
+      ClusterName: !Ref EKSCluster
+      AddonName: kube-proxy
+
+  PodIdentityAddon:
+    Type: AWS::EKS::Addon
+    DependsOn:
+      - EKSNodeGroup
+    Properties:
+      ClusterName: !Ref EKSCluster
+      AddonName: eks-pod-identity-agent
+
+  CloudWatchObservabilityAddon:
+    Type: AWS::EKS::Addon
+    DependsOn:
+      - EKSNodeGroup
+    Properties:
+      ClusterName: !Ref EKSCluster
+      AddonName: amazon-cloudwatch-observability
+
+
+Outputs:
+
+  VpcId:
+    Description: VPC ID
+    Value: !Ref DevOpsVPC
+    Export:
+      Name: logistica-vpc-id
+
+  PublicSubnetA:
+    Value: !Ref PublicSubnetA
+    Export:
+      Name: logistica-public-subnet-a
+
+  PublicSubnetB:
+    Value: !Ref PublicSubnetB
+    Export:
+      Name: logistica-public-subnet-b
+
+  PrivateSubnets:
+    Description: All private subnets
+    Value: !Join
+      - ","
+      - - !Ref PrivateSubnetA1
+        - !Ref PrivateSubnetA2
+        - !Ref PrivateSubnetB1
+        - !Ref PrivateSubnetB2
+
+  ClusterName:
+    Description: EKS Cluster Name
+    Value: !Ref EKSCluster
+
+  ClusterArn:
+    Description: EKS Cluster ARN
+    Value: !GetAtt EKSCluster.Arn
+
+  ClusterEndpoint:
+    Description: Kubernetes API Endpoint
+    Value: !GetAtt EKSCluster.Endpoint
+
+  ClusterSecurityGroup:
+    Description: Cluster Security Group
+    Value: !GetAtt EKSCluster.ClusterSecurityGroupId
+
+  NodeGroupName:
+    Description: Managed Node Group Name
+    Value: !Ref EKSNodeGroup
+
+  FrontendRepoUri:
+    Description: ECR URI - frontend
+    Value: !GetAtt FrontendRepo.RepositoryUri
+
+  VentasRepoUri:
+    Description: ECR URI - ventas-service
+    Value: !GetAtt VentasRepo.RepositoryUri
+
+  DespachosRepoUri:
+    Description: ECR URI - despachos-service
+    Value: !GetAtt DespachosRepo.RepositoryUri
+
+  UpdateKubeconfigCommand:
+    Description: Comando para configurar kubectl contra este cluster
+    Value: !Sub 'aws eks update-kubeconfig --name ${EKSCluster} --region ${AWS::Region}'

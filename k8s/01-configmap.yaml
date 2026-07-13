@@ -1,0 +1,41 @@
+# ================================================================
+# Non-secret configuration. DB_USERNAME / DB_PASSWORD /
+# MYSQL_ROOT_PASSWORD live in a Secret (02-secret.yaml), never here.
+# ================================================================
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: logistica-config
+  namespace: logistica
+data:
+  DB_ENDPOINT: "mysql-db"
+  DB_PORT: "3306"
+  VENTAS_DB_NAME: "ventas_db"
+  DESPACHOS_DB_NAME: "despachos_db"
+  # Same convention docker-compose already used: k8s Service DNS
+  # names resolve the same way inside the cluster's namespace.
+  VENTAS_UPSTREAM: "ventas-service:8080"
+  DESPACHOS_UPSTREAM: "despachos-service:8081"
+  VITE_VENTAS_API_URL: "/api/v1/ventas"
+  VITE_DESPACHOS_API_URL: "/api/v1/despachos"
+---
+# Mounted at /docker-entrypoint-initdb.d on the mysql pod so the
+# two databases get created on first boot, same as the compose setup.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: mysql-init-script
+  namespace: logistica
+data:
+  01-create-databases.sql: |
+    CREATE DATABASE IF NOT EXISTS ventas_db
+      CHARACTER SET utf8mb4
+      COLLATE utf8mb4_unicode_ci;
+
+    CREATE DATABASE IF NOT EXISTS despachos_db
+      CHARACTER SET utf8mb4
+      COLLATE utf8mb4_unicode_ci;
+
+    GRANT ALL PRIVILEGES ON ventas_db.* TO 'logistica_user'@'%';
+    GRANT ALL PRIVILEGES ON despachos_db.* TO 'logistica_user'@'%';
+    FLUSH PRIVILEGES;

@@ -1,0 +1,40 @@
+apiVersion: eksctl.io/v1alpha5
+kind: ClusterConfig
+
+# ============================================================
+# EKS cluster config for AWS Academy Learner Lab
+#
+# CRITICAL: Learner Lab does NOT allow iam:CreateRole /
+# iam:CreateOpenIDConnectProvider. Every role below points at
+# the pre-existing "LabRole" so eksctl never tries to create
+# new IAM entities. Get the ARN with:
+#
+#   aws iam get-role --role-name LabRole --query 'Role.Arn' --output text
+#
+# and paste it into BOTH serviceRoleARN and instanceRoleARN below.
+# ============================================================
+
+metadata:
+  name: logistica-andina
+  region: us-east-1
+  version: "1.29"
+
+iam:
+  serviceRoleARN: "arn:aws:iam::<ACCOUNT_ID>:role/LabRole"
+  # Disable OIDC / IRSA — creating the OIDC provider requires
+  # iam:CreateOpenIDConnectProvider, which Learner Lab blocks.
+  withOIDC: false
+
+managedNodeGroups:
+  - name: logistica-nodes
+    instanceType: t3.medium
+    desiredCapacity: 2
+    minSize: 2
+    maxSize: 3
+    volumeSize: 20
+    iam:
+      instanceRoleARN: "arn:aws:iam::<ACCOUNT_ID>:role/LabRole"
+    labels:
+      tier: app
+    tags:
+      project: logistica-andina
